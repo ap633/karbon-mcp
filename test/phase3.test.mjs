@@ -9,6 +9,8 @@ import { clientConfig } from "../dist/karbon.js";
 
 const sleeps = [];
 clientConfig.sleep = async (ms) => { sleeps.push(ms); };
+clientConfig.minIntervalMs = 0; // spacing and caching are covered in test/volume.test.mjs
+clientConfig.cacheTtlMs = 0;
 console.log = () => {};
 
 let db, log, queue, flags;

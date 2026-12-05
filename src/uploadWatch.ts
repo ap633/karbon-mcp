@@ -10,11 +10,17 @@
 // - FileList covers Contacts, Organizations and Work items only, not client groups.
 // - Files on work items (request/client task uploads) are left out by default:
 //   Karbon already notifies those.
+//
+// Request volume (Karbon asked for < 50k/day, no polling more than hourly): FileList
+// has no date filter, so each run costs one call per client. To keep that down:
+// only contact type 'Client' by default, at most hourly, only in business hours
+// (Mon–Fri 7–19 Sydney by default), and the client list itself is read once a day
+// and cached (in memory and next to the state file).
 
 import fs from "fs";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { kget, mapLimit, odataString, PAGE_SIZE, qs, text, type Rec } from "./karbon.js";
+import { kget, mapLimit, odataString, PAGE_SIZE, qs, text, withKarbonSource, type Rec } from "./karbon.js";
 
 export type Kind = "Contact" | "Organization";
 const KINDS: Record<Kind, { path: string; key: string }> = {
@@ -44,6 +50,8 @@ export type ScanOptions = {
   kinds?: Kind[];
   contactType?: string;
   includeWorkItemFiles?: boolean;
+  refreshClients?: boolean;
+  now?: Date;
 };
 
 // Shared, non-archived files on one client created after `since`. Newest first,
@@ -83,19 +91,70 @@ async function everyClient(path: string, filter?: string): Promise<Rec[]> {
   return out;
 }
 
+// ── Client list cache ────────────────────────────────────────────────────────
+
+// The Contacts / Organizations lists (about 11 pages for all ~1,000 records)
+// change slowly, so each list is read at most once every 24 hours. Kept in memory
+// and, when the watch runs, in a file next to its state file so redeploys reuse it.
+export const CLIENT_LIST_TTL_MS = 24 * 60 * 60 * 1000;
+
+export type ClientRow = { key: string; name: string };
+type ClientList = { at: string; rows: ClientRow[] };
+
+const clientLists = new Map<string, ClientList>();
+let clientListFile: string | null = null;
+
+const listKey = (kind: Kind, contactType: string | undefined) => `${kind}|${contactType ?? "all"}`;
+
+export const clientListFileFor = (stateFile: string) => `${stateFile.replace(/\.json$/i, "")}-clients.json`;
+
+// Where to keep the cached client lists (null: memory only). Loads what's there.
+export function setClientListFile(file: string | null) {
+  clientListFile = file;
+  clientLists.clear();
+  if (!file) return;
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, ClientList>;
+    for (const [k, v] of Object.entries(raw)) if (v && typeof v.at === "string" && Array.isArray(v.rows)) clientLists.set(k, v);
+  } catch { /* none yet */ }
+}
+
+function saveClientLists() {
+  if (!clientListFile) return;
+  try { fs.writeFileSync(clientListFile, JSON.stringify(Object.fromEntries(clientLists))); }
+  catch (e) { console.log(JSON.stringify({ uploadWatch: "client list not saved", error: (e as Error).message })); }
+}
+
+export function clearClientListCache() { clientLists.clear(); saveClientLists(); }
+
+// Contacts or Organizations of this contact type (undefined: all), from the cache
+// when it's under 24 hours old.
+export async function clientsFor(kind: Kind, contactType: string | undefined, opts: { refresh?: boolean; now?: Date } = {}): Promise<{ rows: ClientRow[]; at: string; cached: boolean }> {
+  const now = opts.now ?? new Date();
+  const key = listKey(kind, contactType);
+  const hit = clientLists.get(key);
+  if (!opts.refresh && hit && now.getTime() - Date.parse(hit.at) < CLIENT_LIST_TTL_MS) return { ...hit, cached: true };
+  const k = KINDS[kind];
+  const rows = (await everyClient(k.path, contactType ? `ContactType eq ${odataString(contactType)}` : undefined))
+    .map(c => ({ key: String(c[k.key] ?? ""), name: String(c.FullName ?? c[k.key] ?? "") }))
+    .filter(r => r.key);
+  const list = { at: now.toISOString(), rows };
+  clientLists.set(key, list);
+  saveClientLists();
+  return { ...list, cached: false };
+}
+
 export async function scanUploads(o: ScanOptions): Promise<ScanResult> {
   const result: ScanResult = { scanned: {}, uploads: [], errors: [] };
   for (const kind of o.kinds ?? ["Contact", "Organization"]) {
-    const k = KINDS[kind];
-    const clients = await everyClient(k.path, o.contactType ? `ContactType eq ${odataString(o.contactType)}` : undefined);
+    const clients = (await clientsFor(kind, o.contactType, { refresh: o.refreshClients, now: o.now })).rows;
     result.scanned[kind] = clients.length;
     await mapLimit(clients, CONCURRENCY, async (c) => {
-      const entityKey = String(c[k.key] ?? "");
-      if (!entityKey) return;
+      const entityKey = c.key;
       try {
         for (const f of await filesSince(kind, entityKey, o.since, !!o.includeWorkItemFiles)) {
           result.uploads.push({
-            kind, entityKey, entityName: String(c.FullName ?? entityKey),
+            kind, entityKey, entityName: c.name || entityKey,
             fileKey: String(f.FileContextKey), fileName: String(f.FileName ?? ""),
             fileSize: typeof f.FileSize === "number" ? f.FileSize : null,
             mimeType: typeof f.MimeType === "string" ? f.MimeType : null,
@@ -176,10 +235,17 @@ export type WatchConfig = {
   stateFile: string;
   intervalMinutes: number;
   initialLookbackMinutes: number;
-  contactType?: string;
+  contactType?: string; // undefined: every contact type
+  days: number[]; // Sydney weekdays to run on, 0 = Sunday
+  hours: { from: number; to: number }; // Sydney hours to run in, inclusive (7-19: 7:00 to 19:59)
   mail: MailConfig;
   links: Partial<Record<Kind, string>>;
 };
+
+export const MIN_INTERVAL_MINUTES = 60;
+// Ticks are every 5 minutes, so allow a little slack when deciding a run is due.
+const TICK_MS = 5 * 60_000;
+const DUE_SLACK_MS = 2.5 * 60_000;
 
 export function readState(file: string): WatchState | null {
   try { return JSON.parse(fs.readFileSync(file, "utf8")) as WatchState; } catch { return null; }
@@ -194,24 +260,78 @@ export type RunDeps = { scan?: typeof scanUploads; send?: typeof sendMail; now?:
 // One pass. The watermark only moves after the email has gone (or there was
 // nothing to send), so a failed send is retried on the next pass.
 export async function runUploadWatch(cfg: WatchConfig, deps: RunDeps = {}): Promise<{ newUploads: Upload[]; emailed: boolean; errors: number }> {
-  const now = (deps.now ?? (() => new Date()))();
-  const state = readState(cfg.stateFile) ?? { watermark: new Date(now.getTime() - cfg.initialLookbackMinutes * 60_000).toISOString(), alerted: {} };
-  const since = new Date(new Date(state.watermark).getTime() - OVERLAP_MS);
-  const scan = await (deps.scan ?? scanUploads)({ since, contactType: cfg.contactType });
-  const newUploads = scan.uploads.filter(u => !state.alerted[u.fileKey]);
-  let emailed = false;
-  if (newUploads.length) {
-    const { subject, html } = alertEmail(newUploads, cfg.links);
-    await (deps.send ?? sendMail)(cfg.mail, subject, html);
-    emailed = true;
+  return withKarbonSource("upload-watch", async () => {
+    const now = (deps.now ?? (() => new Date()))();
+    const state = readState(cfg.stateFile) ?? { watermark: new Date(now.getTime() - cfg.initialLookbackMinutes * 60_000).toISOString(), alerted: {} };
+    const since = new Date(new Date(state.watermark).getTime() - OVERLAP_MS);
+    const scan = await (deps.scan ?? scanUploads)({ since, contactType: cfg.contactType, now });
+    const newUploads = scan.uploads.filter(u => !state.alerted[u.fileKey]);
+    let emailed = false;
+    if (newUploads.length) {
+      const { subject, html } = alertEmail(newUploads, cfg.links);
+      await (deps.send ?? sendMail)(cfg.mail, subject, html);
+      emailed = true;
+    }
+    for (const u of newUploads) state.alerted[u.fileKey] = u.dateCreated;
+    for (const [k, d] of Object.entries(state.alerted)) if (now.getTime() - new Date(d).getTime() > ALERTED_TTL_MS) delete state.alerted[k];
+    state.watermark = now.toISOString();
+    writeState(cfg.stateFile, state);
+    console.log(JSON.stringify({ uploadWatch: "run", at: now.toISOString(), since: since.toISOString(), contactType: cfg.contactType ?? "all", scanned: scan.scanned, found: scan.uploads.length, new: newUploads.length, emailed, errors: scan.errors.length }));
+    if (scan.errors.length) console.log(JSON.stringify({ uploadWatch: "errors", sample: scan.errors.slice(0, 5) }));
+    return { newUploads, emailed, errors: scan.errors.length };
+  });
+}
+
+// ── Schedule ─────────────────────────────────────────────────────────────────
+
+const DAY_NAMES = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+
+// "Mon-Fri", "Mon,Wed,Fri", "Sat-Sun", "all". Ranges may wrap (Fri-Mon).
+export function parseDays(spec: string | undefined): number[] {
+  const s = (spec ?? "").trim().toLowerCase();
+  if (!s) return [1, 2, 3, 4, 5];
+  if (s === "all" || s === "*") return [0, 1, 2, 3, 4, 5, 6];
+  const idx = (name: string) => DAY_NAMES.indexOf(name.trim().slice(0, 3));
+  const out = new Set<number>();
+  for (const part of s.split(",")) {
+    const [a, b] = part.split("-").map(idx);
+    if (a < 0 || (b !== undefined && b < 0)) throw new Error(`UPLOAD_WATCH_DAYS: can't read '${part.trim()}' (use e.g. Mon-Fri or Mon,Wed,Fri)`);
+    if (b === undefined) { out.add(a); continue; }
+    for (let d = a; ; d = (d + 1) % 7) { out.add(d); if (d === b) break; }
   }
-  for (const u of newUploads) state.alerted[u.fileKey] = u.dateCreated;
-  for (const [k, d] of Object.entries(state.alerted)) if (now.getTime() - new Date(d).getTime() > ALERTED_TTL_MS) delete state.alerted[k];
-  state.watermark = now.toISOString();
-  writeState(cfg.stateFile, state);
-  console.log(JSON.stringify({ uploadWatch: "run", at: now.toISOString(), since: since.toISOString(), scanned: scan.scanned, found: scan.uploads.length, new: newUploads.length, emailed, errors: scan.errors.length }));
-  if (scan.errors.length) console.log(JSON.stringify({ uploadWatch: "errors", sample: scan.errors.slice(0, 5) }));
-  return { newUploads, emailed, errors: scan.errors.length };
+  return [...out].sort();
+}
+
+// "7-19": runs may start from 7:00 to 19:59 Sydney time. "all" or "0-23": any hour.
+export function parseHours(spec: string | undefined): { from: number; to: number } {
+  const s = (spec ?? "").trim().toLowerCase();
+  if (!s) return { from: 7, to: 19 };
+  if (s === "all" || s === "*") return { from: 0, to: 23 };
+  const m = s.match(/^(\d{1,2})\s*-\s*(\d{1,2})$/);
+  if (!m || Number(m[1]) > 23 || Number(m[2]) > 23 || Number(m[1]) > Number(m[2])) throw new Error(`UPLOAD_WATCH_HOURS: can't read '${spec}' (use e.g. 7-19)`);
+  return { from: Number(m[1]), to: Number(m[2]) };
+}
+
+const sydneyParts = new Intl.DateTimeFormat("en-US", { timeZone: "Australia/Sydney", weekday: "short", hour: "2-digit", hourCycle: "h23" });
+
+export function sydneyDayHour(d: Date): { day: number; hour: number } {
+  const parts = sydneyParts.formatToParts(d);
+  const wd = parts.find(p => p.type === "weekday")?.value.toLowerCase() ?? "";
+  const hour = Number(parts.find(p => p.type === "hour")?.value ?? 0) % 24;
+  return { day: DAY_NAMES.indexOf(wd.slice(0, 3)), hour };
+}
+
+export function inWindow(cfg: Pick<WatchConfig, "days" | "hours">, now: Date): boolean {
+  const { day, hour } = sydneyDayHour(now);
+  return cfg.days.includes(day) && hour >= cfg.hours.from && hour <= cfg.hours.to;
+}
+
+// Due when inside the window and at least intervalMinutes since the last run.
+// lastRun comes from the state file's watermark (or a failed attempt this
+// process made), so a redeploy doesn't trigger an extra scan.
+export function runIsDue(cfg: Pick<WatchConfig, "days" | "hours" | "intervalMinutes">, lastRun: number | null, now: Date): boolean {
+  if (!inWindow(cfg, now)) return false;
+  return lastRun === null || now.getTime() - lastRun >= cfg.intervalMinutes * 60_000 - DUE_SLACK_MS;
 }
 
 export function watchConfigFromEnv(env: NodeJS.ProcessEnv = process.env): WatchConfig | null {
@@ -221,11 +341,21 @@ export function watchConfigFromEnv(env: NodeJS.ProcessEnv = process.env): WatchC
     console.log(`Upload watch not started: missing ${missing.join(", ")}`);
     return null;
   }
+  let days: number[], hours: { from: number; to: number };
+  try {
+    days = parseDays(env.UPLOAD_WATCH_DAYS);
+    hours = parseHours(env.UPLOAD_WATCH_HOURS);
+  } catch (e) {
+    console.log(`Upload watch not started: ${(e as Error).message}`);
+    return null;
+  }
+  const ct = (env.UPLOAD_WATCH_CONTACT_TYPE ?? "").trim();
   return {
     stateFile: env.UPLOAD_WATCH_STATE_FILE || "./upload-watch-state.json",
-    intervalMinutes: Number(env.UPLOAD_WATCH_INTERVAL_MINUTES) || 30,
+    intervalMinutes: Math.max(MIN_INTERVAL_MINUTES, Number(env.UPLOAD_WATCH_INTERVAL_MINUTES) || MIN_INTERVAL_MINUTES),
     initialLookbackMinutes: Number(env.UPLOAD_WATCH_INITIAL_LOOKBACK_MINUTES) || 60,
-    contactType: env.UPLOAD_WATCH_CONTACT_TYPE || undefined,
+    contactType: defaultContactType(ct),
+    days, hours,
     mail: {
       tenantId: env.GRAPH_TENANT_ID!, clientId: env.GRAPH_CLIENT_ID!, clientSecret: env.GRAPH_CLIENT_SECRET!,
       from: env.UPLOAD_ALERT_FROM!,
@@ -235,30 +365,48 @@ export function watchConfigFromEnv(env: NodeJS.ProcessEnv = process.env): WatchC
   };
 }
 
+// '' → 'Client' (the default); 'all' → undefined (every contact type).
+function defaultContactType(v: string | undefined): string | undefined {
+  const s = (v ?? "").trim();
+  if (!s) return "Client";
+  return s.toLowerCase() === "all" ? undefined : s;
+}
+
 export function startUploadWatch(cfg: WatchConfig) {
+  setClientListFile(clientListFileFor(cfg.stateFile));
   let running = false;
+  let lastAttempt: number | null = null;
   const tick = async () => {
     if (running) return;
+    const now = new Date();
+    const st = readState(cfg.stateFile);
+    const fromState = st ? Date.parse(st.watermark) : NaN;
+    const lastRun = Math.max(lastAttempt ?? -Infinity, Number.isFinite(fromState) ? fromState : -Infinity);
+    if (!runIsDue(cfg, Number.isFinite(lastRun) ? lastRun : null, now)) return;
     running = true;
+    lastAttempt = now.getTime();
     try { await runUploadWatch(cfg); } catch (e) { console.log(JSON.stringify({ uploadWatch: "failed", error: e instanceof Error ? e.message : String(e) })); }
     finally { running = false; }
   };
-  console.log(`Upload watch every ${cfg.intervalMinutes} min → ${cfg.mail.to.join(", ")}`);
+  const dayList = cfg.days.map(d => DAY_NAMES[d]).join(",");
+  console.log(`Upload watch every ${cfg.intervalMinutes} min, ${dayList} ${cfg.hours.from}:00–${cfg.hours.to}:59 Sydney, contact type ${cfg.contactType ?? "all"} → ${cfg.mail.to.join(", ")}`);
   setTimeout(tick, 60_000);
-  setInterval(tick, cfg.intervalMinutes * 60_000);
+  setInterval(tick, TICK_MS);
 }
 
 // ── Tool ─────────────────────────────────────────────────────────────────────
 
 export function registerUploadWatchTools(s: McpServer) {
-  s.tool("list_recent_client_uploads", "Files clients can see (IsShared) that appeared on Contacts/Organizations in the last N hours: what the portal upload watch emails about. Read-only, sends nothing. Scans every client, so it takes a few minutes. includeWorkItemFiles adds files attached through requests/work items.", {
+  s.tool("list_recent_client_uploads", "Files clients can see (IsShared) that appeared on Contacts/Organizations in the last N hours: what the portal upload watch emails about. Read-only, sends nothing. One Karbon call per client, so it takes a few minutes. By default only contact type 'Client' (UPLOAD_WATCH_CONTACT_TYPE); pass contactType 'all' for everyone. The client list is cached for 24 hours. includeWorkItemFiles adds files attached through requests/work items.", {
     sinceHours: z.number().min(0.25).max(24 * 31).optional().default(24),
     include: z.array(z.enum(["Contact", "Organization"])).optional().default(["Contact", "Organization"]),
-    contactType: z.string().optional().describe("Only clients of this contact type, e.g. Client"),
+    contactType: z.string().optional().describe("Only clients of this contact type. Default: the watch's setting (Client). 'all' for every contact type."),
     includeWorkItemFiles: z.boolean().optional().default(false),
+    refreshClientList: z.boolean().optional().default(false).describe("Re-read the client list from Karbon instead of the 24-hour cache."),
   }, async (a) => {
     const since = new Date(Date.now() - a.sinceHours * 3_600_000);
-    const r = await scanUploads({ since, kinds: [...new Set(a.include)], contactType: a.contactType, includeWorkItemFiles: a.includeWorkItemFiles });
-    return text({ since: since.toISOString(), scanned: r.scanned, found: r.uploads.length, uploads: r.uploads, ...(r.errors.length ? { errors: r.errors.slice(0, 20), errorCount: r.errors.length } : {}) });
+    const contactType = defaultContactType(a.contactType ?? process.env.UPLOAD_WATCH_CONTACT_TYPE);
+    const r = await scanUploads({ since, kinds: [...new Set(a.include)], contactType, includeWorkItemFiles: a.includeWorkItemFiles, refreshClients: a.refreshClientList });
+    return text({ since: since.toISOString(), contactType: contactType ?? "all", scanned: r.scanned, found: r.uploads.length, uploads: r.uploads, ...(r.errors.length ? { errors: r.errors.slice(0, 20), errorCount: r.errors.length } : {}) });
   });
 }

@@ -7,10 +7,12 @@ import assert from "node:assert/strict";
 import fs from "fs";
 import os from "os";
 import path from "path";
-import { scanUploads, runUploadWatch, alertEmail, watchConfigFromEnv } from "../dist/uploadWatch.js";
+import { scanUploads, runUploadWatch, alertEmail, watchConfigFromEnv, clearClientListCache, setClientListFile, clientsFor, runIsDue, inWindow, parseDays, parseHours, clientListFileFor } from "../dist/uploadWatch.js";
 import { clientConfig } from "../dist/karbon.js";
 
 clientConfig.sleep = async () => {};
+clientConfig.minIntervalMs = 0; // spacing and caching are covered in test/volume.test.mjs
+clientConfig.cacheTtlMs = 0;
 console.log = () => {};
 
 const API = "https://api.karbonhq.com/v3";
@@ -33,6 +35,8 @@ beforeEach(() => {
   mail = [];
   contacts = baseContacts;
   files = { C1: [], C2: [], O1: [] };
+  setClientListFile(null);
+  clearClientListCache();
 });
 
 globalThis.fetch = async (url, opts = {}) => {
@@ -149,5 +153,87 @@ test("config is off unless enabled, and needs the Graph settings", () => {
   assert.equal(watchConfigFromEnv({ UPLOAD_WATCH_ENABLED: "true" }), null);
   const c = watchConfigFromEnv({ UPLOAD_WATCH_ENABLED: "true", GRAPH_TENANT_ID: "t", GRAPH_CLIENT_ID: "c", GRAPH_CLIENT_SECRET: "s", UPLOAD_ALERT_FROM: "info@dreamaccounting.com.au" });
   assert.deepEqual(c.mail.to, ["info@dreamaccounting.com.au"]);
-  assert.equal(c.intervalMinutes, 30);
+  assert.equal(c.intervalMinutes, 60, "default hourly");
+  assert.equal(c.contactType, "Client", "only clients by default");
+  assert.deepEqual(c.days, [1, 2, 3, 4, 5]);
+  assert.deepEqual(c.hours, { from: 7, to: 19 });
+});
+
+// ── Request volume: schedule, contact type, cached client list ──────────────
+
+const env = (extra = {}) => ({ UPLOAD_WATCH_ENABLED: "true", GRAPH_TENANT_ID: "t", GRAPH_CLIENT_ID: "c", GRAPH_CLIENT_SECRET: "s", UPLOAD_ALERT_FROM: "info@dreamaccounting.com.au", ...extra });
+
+test("interval below 60 minutes is raised to 60; 'all' restores every contact type", () => {
+  assert.equal(watchConfigFromEnv(env({ UPLOAD_WATCH_INTERVAL_MINUTES: "30" })).intervalMinutes, 60);
+  assert.equal(watchConfigFromEnv(env({ UPLOAD_WATCH_INTERVAL_MINUTES: "120" })).intervalMinutes, 120);
+  assert.equal(watchConfigFromEnv(env({ UPLOAD_WATCH_CONTACT_TYPE: "all" })).contactType, undefined);
+  assert.equal(watchConfigFromEnv(env({ UPLOAD_WATCH_CONTACT_TYPE: "Prospect" })).contactType, "Prospect");
+  const c = watchConfigFromEnv(env({ UPLOAD_WATCH_DAYS: "Mon,Wed,Sat-Sun", UPLOAD_WATCH_HOURS: "8-17" }));
+  assert.deepEqual(c.days, [0, 1, 3, 6]);
+  assert.deepEqual(c.hours, { from: 8, to: 17 });
+  assert.equal(watchConfigFromEnv(env({ UPLOAD_WATCH_HOURS: "nonsense" })), null, "bad window: not started");
+});
+
+test("parseDays and parseHours", () => {
+  assert.deepEqual(parseDays(undefined), [1, 2, 3, 4, 5]);
+  assert.deepEqual(parseDays("all"), [0, 1, 2, 3, 4, 5, 6]);
+  assert.deepEqual(parseDays("Fri-Mon"), [0, 1, 5, 6]);
+  assert.throws(() => parseDays("Funday"));
+  assert.deepEqual(parseHours("all"), { from: 0, to: 23 });
+  assert.throws(() => parseHours("19-7"));
+});
+
+test("window is Sydney time, Mon–Fri 7:00–19:59 by default", () => {
+  const w = { days: [1, 2, 3, 4, 5], hours: { from: 7, to: 19 } };
+  // Sydney is UTC+11 in December.
+  assert.equal(inWindow(w, new Date("2026-12-07T20:00:00Z")), true, "Tue 7:00 Sydney");
+  assert.equal(inWindow(w, new Date("2026-12-07T19:59:00Z")), false, "Tue 6:59 Sydney");
+  assert.equal(inWindow(w, new Date("2026-12-08T08:59:00Z")), true, "Tue 19:59 Sydney");
+  assert.equal(inWindow(w, new Date("2026-12-08T09:00:00Z")), false, "Tue 20:00 Sydney");
+  assert.equal(inWindow(w, new Date("2026-12-05T23:00:00Z")), false, "Sun 10:00 Sydney");
+});
+
+test("a run is due only in the window and an interval after the last one (so redeploys don't add scans)", () => {
+  const c = { days: [1, 2, 3, 4, 5], hours: { from: 7, to: 19 }, intervalMinutes: 60 };
+  const now = new Date("2026-12-08T00:00:00Z"); // Tue 11:00 Sydney
+  assert.equal(runIsDue(c, null, now), true, "never run");
+  assert.equal(runIsDue(c, now.getTime() - 20 * 60_000, now), false, "ran 20 min ago (e.g. before a redeploy)");
+  assert.equal(runIsDue(c, now.getTime() - 60 * 60_000, now), true);
+  assert.equal(runIsDue(c, now.getTime() - 59 * 60_000, now), true, "5-minute ticks: a little slack");
+  assert.equal(runIsDue(c, null, new Date("2026-12-05T23:00:00Z")), false, "Sunday");
+  // 13 hourly runs fit in a 7–19 window.
+  let runs = 0, last = null;
+  for (let t = Date.parse("2026-12-07T13:00:00Z"); t < Date.parse("2026-12-08T13:00:00Z"); t += 5 * 60_000) {
+    if (runIsDue(c, last, new Date(t))) { runs++; last = t; }
+  }
+  assert.equal(runs, 13);
+});
+
+test("client list is read once and reused for 24 hours, by the watch and the tool alike", async () => {
+  const t0 = new Date("2026-12-08T00:00:00Z");
+  await scanUploads({ since: t0, kinds: ["Contact"], contactType: "Client", now: t0 });
+  await scanUploads({ since: t0, kinds: ["Contact"], contactType: "Client", now: new Date(t0.getTime() + 23 * 3_600_000) });
+  const lists = () => log.filter(u => u.pathname.endsWith("/Contacts")).length;
+  assert.equal(lists(), 1, "second scan used the cached list");
+  assert.equal(log.filter(u => u.pathname.endsWith("/FileList/Contact")).length, 4, "FileList still read for each client each run");
+  await scanUploads({ since: t0, kinds: ["Contact"], contactType: "Client", now: new Date(t0.getTime() + 25 * 3_600_000) });
+  assert.equal(lists(), 2, "re-read after 24 hours");
+  await scanUploads({ since: t0, kinds: ["Contact"], contactType: "Client", refreshClients: true, now: new Date(t0.getTime() + 25 * 3_600_000) });
+  assert.equal(lists(), 3, "refresh re-reads");
+  await scanUploads({ since: t0, kinds: ["Contact"], now: new Date(t0.getTime() + 25 * 3_600_000) });
+  assert.equal(lists(), 4, "a different contact type is its own list");
+});
+
+test("cached client list survives a restart through the file next to the state file", async () => {
+  const stateFile = tmpState();
+  const listFile = clientListFileFor(stateFile);
+  assert.ok(listFile.endsWith("state-clients.json"));
+  setClientListFile(listFile);
+  const t0 = new Date();
+  await clientsFor("Contact", "Client", { now: t0 });
+  setClientListFile(listFile); // as after a redeploy
+  const again = await clientsFor("Contact", "Client", { now: t0 });
+  assert.equal(again.cached, true);
+  assert.deepEqual(again.rows, [{ key: "C1", name: "Jane Smith" }, { key: "C2", name: "Bob Jones" }]);
+  assert.equal(log.filter(u => u.pathname.endsWith("/Contacts")).length, 1);
 });

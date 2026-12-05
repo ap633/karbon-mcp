@@ -5,7 +5,7 @@ import { registerCustomFieldTools } from "./customFields.js";
 import { registerBusinessCardTools, updateBusinessCard, cardUpdateShape } from "./businessCards.js";
 import { registerClientRecordTools, addDescriptions } from "./clientRecords.js";
 import { registerUploadWatchTools } from "./uploadWatch.js";
-import { kget, pageAll, pageResult, qs, odataString, text, KarbonError, PRIMARY_STATUSES, toSpacedStatus, sameStatus, normalizeStatusFilter, getTenantSettings, validSecondaryStatuses, verifiedWrite, workItemPutBody, WORK_ITEM_STABLE_FIELDS, expectEqual, expectUnchanged, eqCaseless, eqDay, eqMoney, } from "./karbon.js";
+import { kget, pageAll, pageResult, qs, odataString, text, KarbonError, PRIMARY_STATUSES, toSpacedStatus, sameStatus, normalizeStatusFilter, getTenantSettings, validSecondaryStatuses, clearKarbonCache, withKarbonSource, verifiedWrite, workItemPutBody, WORK_ITEM_STABLE_FIELDS, expectEqual, expectUnchanged, eqCaseless, eqDay, eqMoney, } from "./karbon.js";
 // All Karbon calls go through src/karbon.ts (auth headers, 429 / 409 handling,
 // @odata.nextLink paging, read-back verification). Endpoints are taken from
 // docs/KarbonAPI.json only.
@@ -20,6 +20,9 @@ const listParams = {
         .describe("Continue an earlier listing: pass the @odata.nextLink it returned. Filters are already inside the link, so other parameters are ignored."),
 };
 const reasonParam = z.string().trim().min(1).describe("Why this change is being made — required for auditability");
+// Users, work templates, tenant settings and custom field definitions are cached for
+// 24 h (KARBON_CACHE_TTL_HOURS); a redeploy also clears the cache.
+const refreshParam = z.boolean().optional().default(false).describe("Read fresh from Karbon instead of the 24-hour cache.");
 // pageSize: rows per request, for endpoints whose $top limit is below PAGE_SIZE (100).
 // skipFallback: page by $skip when the endpoint returns a count but no nextLink.
 const listing = (path, params, maxRecords, nextLink, pageSize, skipFallback) => pageAll(path, params, { maxRecords, from: nextLink, pageSize, skipFallback }).then(pageResult);
@@ -44,8 +47,23 @@ const createdReadBack = (keyField, getPath) => async (res) => {
     return (await kget(getPath(key)) ?? {});
 };
 const pick = (o, fields) => Object.fromEntries(fields.map(f => [f, o[f] ?? null]));
+// Count each tool's Karbon requests under 'tool:<name>' (see karbonRequestStats).
+// Wraps s.tool once, so every tool registered on this server, including those
+// added by the register*Tools modules, is tagged without touching each one.
+export function tagToolSources(s) {
+    const register = s.tool.bind(s);
+    s.tool = (...args) => {
+        const name = String(args[0]);
+        const cb = args[args.length - 1];
+        if (typeof cb === "function") {
+            args[args.length - 1] = (...cbArgs) => withKarbonSource(`tool:${name}`, () => cb(...cbArgs));
+        }
+        return register(...args);
+    };
+    return s;
+}
 export function createServer() {
-    const s = new McpServer({ name: "karbon-mcp", version: "2.3.0" });
+    const s = tagToolSources(new McpServer({ name: "karbon-mcp", version: "2.3.0" }));
     // ── CONTACTS ──────────────────────────────────────────────────────────────
     s.tool("list_contacts", "List contacts (people) from Karbon. Follows @odata.nextLink up to maxRecords; returns @odata.nextLink if more exist. Filters accept eq, contains and and only (no or, no startswith).", {
         filter: z.string().optional().describe("OData filter on FullName, EmailAddress, PhoneNumber, ContactType or ExternalKey, e.g. \"ContactType eq 'Client'\" or \"contains(FullName,'Smith')\""),
@@ -452,8 +470,17 @@ export function createServer() {
         ...listParams,
         maxRecords: z.number().int().min(1).max(2000).optional().default(100)
             .describe("Stop after about this many templates (read 10 at a time). Default 100."),
-    }, async ({ filter, maxRecords, nextLink }) => text(await listing("/WorkTemplates", { $filter: filter }, maxRecords, nextLink, WORK_TEMPLATES_PAGE_SIZE, true)));
-    s.tool("get_work_template", "Get a single work template by key", { workTemplateKey: z.string() }, async ({ workTemplateKey }) => text(await kget(`/WorkTemplates/${enc(workTemplateKey)}`)));
+        refresh: refreshParam,
+    }, async ({ filter, maxRecords, nextLink, refresh }) => {
+        if (refresh)
+            clearKarbonCache("WorkTemplates");
+        return text(await listing("/WorkTemplates", { $filter: filter }, maxRecords, nextLink, WORK_TEMPLATES_PAGE_SIZE, true));
+    });
+    s.tool("get_work_template", "Get a single work template by key", { workTemplateKey: z.string(), refresh: refreshParam }, async ({ workTemplateKey, refresh }) => {
+        if (refresh)
+            clearKarbonCache("WorkTemplates");
+        return text(await kget(`/WorkTemplates/${enc(workTemplateKey)}`));
+    });
     // ── TIMESHEETS (deprecated) & TIME ENTRIES ────────────────────────────────
     s.tool("list_timesheets", "DEPRECATED by Karbon — use list_time_entries instead (per-day, per-task logged time). Timesheets aggregate time to the timesheet period (weekly by default).", {
         filter: z.string().optional().describe("OData filter e.g. \"StartDate gt 2026-01-01T00:00:00Z\" or \"WorkItemKeys/any(x: x in ('k1','k2'))\""),
@@ -725,15 +752,31 @@ export function createServer() {
     s.tool("list_users", "List users in your Karbon account. Follows @odata.nextLink up to maxRecords.", {
         filter: z.string().optional().describe("e.g. \"Name eq 'Jane Smith'\" or \"EmailAddress eq 'jane@firm.com'\""),
         ...listParams,
-    }, async ({ filter, maxRecords, nextLink }) => text(await listing("/Users", { $filter: filter }, maxRecords, nextLink)));
-    s.tool("get_user", "Get details for a single user", { userId: z.string() }, async ({ userId }) => text(await kget(`/Users/${enc(userId)}`)));
-    s.tool("list_team_members", "List team members (simplified user list)", listParams, async ({ maxRecords, nextLink }) => text(await listing("/Users", {}, maxRecords, nextLink)));
+        refresh: refreshParam,
+    }, async ({ filter, maxRecords, nextLink, refresh }) => {
+        if (refresh)
+            clearKarbonCache("Users");
+        return text(await listing("/Users", { $filter: filter }, maxRecords, nextLink));
+    });
+    s.tool("get_user", "Get details for a single user", { userId: z.string(), refresh: refreshParam }, async ({ userId, refresh }) => {
+        if (refresh)
+            clearKarbonCache("Users");
+        return text(await kget(`/Users/${enc(userId)}`));
+    });
+    s.tool("list_team_members", "List team members (simplified user list)", { ...listParams, refresh: refreshParam }, async ({ maxRecords, nextLink, refresh }) => {
+        if (refresh)
+            clearKarbonCache("Users");
+        return text(await listing("/Users", {}, maxRecords, nextLink));
+    });
     // ── DASHBOARD & SEARCH ────────────────────────────────────────────────────
-    s.tool("get_work_summary", "Dashboard summary of work across all primary statuses: total count per status plus up to maxPerStatus items each.", {
+    s.tool("get_work_summary", "Dashboard summary of open work: total count per primary status plus up to maxPerStatus items each. Completed work is left out unless includeCompleted is true (it is most of the work in Karbon, so reading it is slow and costly).", {
         maxPerStatus: z.number().int().min(1).max(1000).optional().default(100),
-    }, async ({ maxPerStatus }) => {
+        includeCompleted: z.boolean().optional().default(false).describe("Also summarise Completed work. Default false."),
+    }, async ({ maxPerStatus, includeCompleted }) => {
         const results = {};
         for (const st of PRIMARY_STATUSES) {
+            if (st === "Completed" && !includeCompleted)
+                continue;
             const p = await pageAll("/WorkItems", { $filter: `PrimaryStatus eq '${st}'`, $count: true, $select: "WorkItemKey,Title,WorkType,PrimaryStatus,SecondaryStatus,DueDate,AssigneeEmailAddress,ClientName" }, { maxRecords: maxPerStatus });
             results[st] = pageResult(p);
         }

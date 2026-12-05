@@ -13,7 +13,9 @@ import { kget, pageAll, mapLimit, verifiedWrite, workItemPutBody, toSpacedStatus
 // - GET returns no-space PrimaryStatus ("InProgress"); PUT bodies are sent the spaced form.
 // - Writes can silently fail, so every write is verified by a GET read-back.
 // Auth, 429/409 handling, nextLink paging and verification come from ./karbon.ts.
-const MEMBERSHIP_TTL_MS = 10 * 60 * 1000;
+// Group membership changes rarely and costs one GET per group to load, so keep it
+// 6 hours. Membership writes (add/remove member, set_work_client_group) clear it.
+const MEMBERSHIP_TTL_MS = 6 * 60 * 60 * 1000;
 const OPEN_STATUSES = ["Planned", "Ready To Start", "In Progress", "Waiting"];
 const kf = kget;
 const pageAllRows = async (path, filter) => (await pageAll(path, filter ? { $filter: filter } : {})).value;
@@ -82,7 +84,7 @@ export function registerGroupAuditTools(server) {
         completedSince: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("YYYY-MM-DD. Also scan Completed work with CompletedDate on/after this date."),
         assigneeEmail: z.string().optional().describe("Only include work assigned to this email (case-insensitive)."),
         includeStandalone: z.boolean().optional().default(false).describe("Also list clients with ungrouped work who belong to no group."),
-        refreshMembership: z.boolean().optional().default(false).describe("Force a reload of group membership (otherwise cached for 10 minutes)."),
+        refreshMembership: z.boolean().optional().default(false).describe("Force a reload of group membership (otherwise cached for 6 hours, and cleared after membership or work-group writes)."),
     }, async ({ statuses, completedSince, assigneeEmail, includeStandalone, refreshMembership }) => {
         const ms = await loadMembership(refreshMembership);
         const filters = (statuses?.length ? statuses : [...OPEN_STATUSES])
@@ -226,6 +228,8 @@ export function registerGroupAuditTools(server) {
                 return { ...base, status: "error", error: e.message };
             }
         });
+        if (!dryRun)
+            clearMembershipCache();
         const tally = {};
         for (const r of results)
             tally[r.status] = (tally[r.status] ?? 0) + 1;
