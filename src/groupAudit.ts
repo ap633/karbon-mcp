@@ -16,7 +16,9 @@ import { kget, pageAll, mapLimit, verifiedWrite, workItemPutBody, toSpacedStatus
 // - Writes can silently fail, so every write is verified by a GET read-back.
 // Auth, 429/409 handling, nextLink paging and verification come from ./karbon.ts.
 
-const MEMBERSHIP_TTL_MS = 10 * 60 * 1000;
+// Group membership changes rarely and costs one GET per group to load, so keep it
+// 6 hours. Membership writes (add/remove member, set_work_client_group) clear it.
+const MEMBERSHIP_TTL_MS = 6 * 60 * 60 * 1000;
 
 const OPEN_STATUSES = ["Planned", "Ready To Start", "In Progress", "Waiting"] as const;
 
@@ -111,7 +113,7 @@ export function registerGroupAuditTools(server: McpServer) {
     completedSince: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("YYYY-MM-DD. Also scan Completed work with CompletedDate on/after this date."),
     assigneeEmail: z.string().optional().describe("Only include work assigned to this email (case-insensitive)."),
     includeStandalone: z.boolean().optional().default(false).describe("Also list clients with ungrouped work who belong to no group."),
-    refreshMembership: z.boolean().optional().default(false).describe("Force a reload of group membership (otherwise cached for 10 minutes)."),
+    refreshMembership: z.boolean().optional().default(false).describe("Force a reload of group membership (otherwise cached for 6 hours, and cleared after membership or work-group writes)."),
   }, async ({ statuses, completedSince, assigneeEmail, includeStandalone, refreshMembership }) => {
     const ms = await loadMembership(refreshMembership);
 
@@ -245,6 +247,7 @@ export function registerGroupAuditTools(server: McpServer) {
       }
     });
 
+    if (!dryRun) clearMembershipCache();
     const tally: Record<string, number> = {};
     for (const r of results) tally[r.status] = (tally[r.status] ?? 0) + 1;
     return { content: [{ type: "text", text: JSON.stringify({ dryRun, reason, tally, results }) }] };

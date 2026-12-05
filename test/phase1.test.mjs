@@ -10,6 +10,8 @@ import { clientConfig, clearTenantCache, normalizeStatusFilter, rateLimitDelayMs
 
 const sleeps = [];
 clientConfig.sleep = async (ms) => { sleeps.push(ms); };
+clientConfig.minIntervalMs = 0; // spacing and caching are covered in test/volume.test.mjs
+clientConfig.cacheTtlMs = 0;
 console.log = () => {}; // silence audit lines
 
 // ── Mock Karbon ──────────────────────────────────────────────────────────────
@@ -173,7 +175,8 @@ test("normalizeStatusFilter rewrites no-space PrimaryStatus values", () => {
 test("rateLimitDelayMs reads the delay from the message", () => {
   assert.equal(rateLimitDelayMs('{"message":"Rate limit is exceeded. Try again in 10 seconds."}', null), 10_000);
   assert.equal(rateLimitDelayMs("slow down", "3"), 3_000);
-  assert.equal(rateLimitDelayMs("slow down", null), 10_000);
+  assert.equal(rateLimitDelayMs("slow down", null), null);
+  assert.equal(rateLimitDelayMs("Try again in 5 seconds", "8"), 8_000);
 });
 
 // ── PrimaryStatus filter (no-space form) ─────────────────────────────────────

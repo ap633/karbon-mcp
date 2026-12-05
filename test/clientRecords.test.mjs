@@ -10,6 +10,8 @@ import { clientConfig, clearTenantCache } from "../dist/karbon.js";
 import { alreadyPresent, normDescription } from "../dist/clientRecords.js";
 
 clientConfig.sleep = async () => {};
+clientConfig.minIntervalMs = 0; // spacing and caching are covered in test/volume.test.mjs
+clientConfig.cacheTtlMs = 0;
 console.log = () => {};
 
 let db, log, queue, flags;
