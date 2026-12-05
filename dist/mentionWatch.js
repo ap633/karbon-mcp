@@ -17,10 +17,18 @@
 // subscription pointing somewhere else. We check it at most every 3.5 hours and
 // only create it when Karbon says it's gone (404), per Karbon's rules.
 //
+// Signing (optional): with MENTION_WEBHOOK_SIGNING_KEY set, a new subscription is
+// created with that SigningKey and Karbon's `Signature` header is checked: HMAC-SHA256
+// of the raw body with the key, hex. Karbon's spec only says "HMAC signature"; the
+// example is 64 hex characters, which fits SHA-256. A delivery whose Signature
+// doesn't match is refused. Unsigned deliveries are still accepted on the secret URL
+// (subscriptions made before the key was set aren't signed) unless
+// MENTION_REQUIRE_SIGNATURE=true.
+//
 // Off unless MENTION_WATCH_ENABLED=true.
 import fs from "fs";
-import { timingSafeEqual } from "crypto";
-import { kget, ksend, KarbonError } from "./karbon.js";
+import { createHmac, timingSafeEqual } from "crypto";
+import { kget, ksend, KarbonError, withKarbonSource } from "./karbon.js";
 const MAX_QUEUE = 200;
 const MAX_SEEN = 5000;
 const MAX_EVENTS = 50;
@@ -35,7 +43,20 @@ export function mentionConfigFromEnv(env = process.env) {
         return null;
     }
     const domain = env.MENTION_PUBLIC_URL || (env.RAILWAY_PUBLIC_DOMAIN ? `https://${env.RAILWAY_PUBLIC_DOMAIN}` : "");
+    // Karbon: at least 16 characters, letters, numbers, dashes or underscores.
+    const signingKey = (env.MENTION_WEBHOOK_SIGNING_KEY ?? "").trim();
+    if (signingKey && !/^[A-Za-z0-9_-]{16,}$/.test(signingKey)) {
+        console.log("Mention watch NOT started: MENTION_WEBHOOK_SIGNING_KEY must be at least 16 letters, numbers, dashes or underscores.");
+        return null;
+    }
+    const requireSignature = env.MENTION_REQUIRE_SIGNATURE === "true";
+    if (requireSignature && !signingKey) {
+        console.log("Mention watch NOT started: MENTION_REQUIRE_SIGNATURE=true needs MENTION_WEBHOOK_SIGNING_KEY.");
+        return null;
+    }
     return {
+        signingKey: signingKey || null,
+        requireSignature,
         webhookSecret,
         queueToken,
         publicUrl: domain ? domain.replace(/\/+$/, "") : null,
@@ -103,9 +124,10 @@ function saveState(file, s) {
         console.log("Mention watch: could not save state:", e.message);
     }
 }
+// One event, { Events: [...] }, or (BatchSize > 1) a bare JSON array of events.
 export function parseEvents(body) {
     const b = (body ?? {});
-    const list = Array.isArray(b.Events) ? b.Events : [b];
+    const list = Array.isArray(body) ? body : Array.isArray(b.Events) ? b.Events : [b];
     return list
         .filter(e => e && typeof e.ResourcePermaKey === "string")
         .map(e => ({ key: String(e.ResourcePermaKey), type: String(e.ResourceType ?? ""), action: String(e.ActionType ?? ""), parentKey: e.ParentEntityKey ? String(e.ParentEntityKey) : null }));
@@ -164,30 +186,45 @@ export async function processNote(noteId, s, cfg) {
     return [m];
 }
 export async function handleEvents(body, s, cfg) {
-    const out = [];
-    for (const ev of parseEvents(body)) {
-        let result = "ignored";
-        try {
-            // A new comment on an existing note comes as NoteComment, keyed by the comment,
-            // with the note as its parent.
-            const noteKey = /^note$/i.test(ev.type) ? ev.key : /^notecomment$/i.test(ev.type) ? ev.parentKey : null;
-            if (noteKey && /^(inserted|updated)$/i.test(ev.action)) {
-                const found = await processNote(noteKey, s, cfg);
-                out.push(...found);
-                result = found.length ? `queued ${found.map(f => f.id).join(", ")}` : "no new mention";
+    return withKarbonSource("mention-watch", async () => {
+        const out = [];
+        // A batch often holds several events for one note (the note, then its comments,
+        // or repeated edits). processNote reads the whole note with its comments, so
+        // fetch each note once per batch.
+        const done = new Set();
+        for (const ev of parseEvents(body)) {
+            let result = "ignored";
+            try {
+                // A new comment on an existing note comes as NoteComment, keyed by the comment,
+                // with the note as its parent.
+                const noteKey = /^note$/i.test(ev.type) ? ev.key : /^notecomment$/i.test(ev.type) ? ev.parentKey : null;
+                if (noteKey && /^(inserted|updated)$/i.test(ev.action)) {
+                    if (done.has(noteKey)) {
+                        result = "note already read in this batch";
+                    }
+                    else {
+                        done.add(noteKey);
+                        const found = await processNote(noteKey, s, cfg);
+                        out.push(...found);
+                        result = found.length ? `queued ${found.map(f => f.id).join(", ")}` : "no new mention";
+                    }
+                }
             }
+            catch (e) {
+                result = `error: ${e.message.slice(0, 200)}`;
+            }
+            s.events.push({ at: new Date().toISOString(), type: ev.type, action: ev.action, key: ev.key, result });
+            console.log(`Mention watch: ${ev.type} ${ev.action} ${ev.key} → ${result}`);
         }
-        catch (e) {
-            result = `error: ${e.message.slice(0, 200)}`;
-        }
-        s.events.push({ at: new Date().toISOString(), type: ev.type, action: ev.action, key: ev.key, result });
-        console.log(`Mention watch: ${ev.type} ${ev.action} ${ev.key} → ${result}`);
-    }
-    saveState(cfg.stateFile, s);
-    return out;
+        saveState(cfg.stateFile, s);
+        return out;
+    });
 }
 // ---------- webhook subscription upkeep ----------
-export async function ensureSubscription(s, cfg) {
+export function ensureSubscription(s, cfg) {
+    return withKarbonSource("mention-watch", () => checkSubscription(s, cfg));
+}
+async function checkSubscription(s, cfg) {
     const target = cfg.publicUrl ? `${cfg.publicUrl}/karbon/webhook/${cfg.webhookSecret}` : null;
     let status;
     try {
@@ -210,7 +247,7 @@ export async function ensureSubscription(s, cfg) {
             status = "missing, and no public URL to subscribe (set MENTION_PUBLIC_URL)";
         }
         else {
-            await ksend("POST", "/WebhookSubscriptions", { TargetUrl: target, WebhookType: "Note" });
+            await ksend("POST", "/WebhookSubscriptions", { TargetUrl: target, WebhookType: "Note", ...(cfg.signingKey ? { SigningKey: cfg.signingKey } : {}) });
             status = "created";
         }
     }
@@ -237,14 +274,34 @@ function readBody(req) {
         }
         else
             chunks.push(c); });
-        req.on("end", () => resolve(Buffer.concat(chunks).toString()));
+        req.on("end", () => resolve(Buffer.concat(chunks)));
         req.on("error", reject);
     });
+}
+// Karbon's Signature header: HMAC-SHA256 of the raw body keyed with the
+// SigningKey, as hex. Case and an optional "sha256=" prefix are tolerated.
+export function signatureFor(rawBody, signingKey) {
+    return createHmac("sha256", signingKey).update(rawBody).digest("hex");
+}
+export function validSignature(rawBody, header, signingKey) {
+    const given = header.trim().replace(/^sha256=/i, "").toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(given))
+        return false;
+    return timingSafeEqual(Buffer.from(given, "hex"), Buffer.from(signatureFor(rawBody, signingKey), "hex"));
+}
+// "ok", or why the delivery is refused. Never includes the key or the signature.
+export function checkDelivery(rawBody, signatureHeader, cfg) {
+    if (!cfg.signingKey)
+        return "ok";
+    if (!signatureHeader)
+        return cfg.requireSignature ? "unsigned" : "ok";
+    return validSignature(rawBody, signatureHeader, cfg.signingKey) ? "ok" : "bad signature";
 }
 export function startMentionWatch(cfg, opts = {}) {
     const s = loadState(cfg.stateFile);
     saveState(cfg.stateFile, s);
     let chain = Promise.resolve();
+    let warnedUnsigned = false;
     if (opts.timers !== false) {
         const check = () => { chain = chain.then(() => ensureSubscription(s, cfg)).catch(() => { }); };
         check();
@@ -259,9 +316,30 @@ export function startMentionWatch(cfg, opts = {}) {
                 res.end("Not found");
                 return true;
             }
+            let raw;
+            try {
+                raw = await readBody(req);
+            }
+            catch {
+                res.writeHead(400);
+                res.end("Bad request");
+                return true;
+            }
+            const sig = req.headers["signature"];
+            const check = checkDelivery(raw, Array.isArray(sig) ? sig[0] : sig, cfg);
+            if (check !== "ok") {
+                console.log(`Mention watch: webhook refused (${check})`);
+                res.writeHead(401);
+                res.end("Unauthorized");
+                return true;
+            }
+            if (cfg.signingKey && !sig && !warnedUnsigned) {
+                warnedUnsigned = true;
+                console.log("Mention watch: unsigned webhook accepted on the secret URL. The Note subscription was probably made before MENTION_WEBHOOK_SIGNING_KEY was set; recreate it to get signed deliveries.");
+            }
             let body;
             try {
-                body = JSON.parse(await readBody(req));
+                body = JSON.parse(raw.toString("utf8"));
             }
             catch {
                 res.writeHead(400);

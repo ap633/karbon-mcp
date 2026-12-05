@@ -1,6 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { kget, pageAll, qs, odataString, text, verifiedWrite, KarbonError, type Rec } from "./karbon.js";
+import { kget, pageAll, qs, odataString, text, verifiedWrite, KarbonError, clearKarbonCache, type Rec } from "./karbon.js";
 
 // Custom fields (docs/KARBON_API.md › Custom Fields; Workflow 3).
 //
@@ -22,7 +22,9 @@ type FieldValue = { Key: string; Name: string; Type: FieldType; Value: string[] 
 
 const lc = (s: unknown) => (typeof s === "string" ? s.trim().toLowerCase() : "");
 
-async function listDefinitions(): Promise<Definition[]> {
+// Cached for 24 h (src/karbon.ts); create/delete clear it. refresh reads fresh.
+async function listDefinitions(refresh = false): Promise<Definition[]> {
+  if (refresh) clearKarbonCache("CustomFields");
   // The endpoint takes no paging parameters; follow nextLink if Karbon sends one.
   return (await pageAll("/CustomFields", {}, { from: "/CustomFields" })).value as unknown as Definition[];
 }
@@ -136,8 +138,10 @@ export function sameValue(type: FieldType, a: string[], b: string[]): boolean {
 }
 
 export function registerCustomFieldTools(s: McpServer) {
-  s.tool("list_custom_fields", "List the custom field definitions in this Karbon account: Key, Name, Type (Text, Number, Date, Boolean, Colleague, ListSingleSelect, ListMultipleSelect), whether visible on Contacts and/or Organizations, and ListOptions for list types.", {}, async () => {
-    const defs = await listDefinitions();
+  s.tool("list_custom_fields", "List the custom field definitions in this Karbon account: Key, Name, Type (Text, Number, Date, Boolean, Colleague, ListSingleSelect, ListMultipleSelect), whether visible on Contacts and/or Organizations, and ListOptions for list types. Cached for 24 hours; refresh reads fresh.", {
+    refresh: z.boolean().optional().default(false).describe("Read fresh from Karbon instead of the 24-hour cache."),
+  }, async ({ refresh }) => {
+    const defs = await listDefinitions(refresh);
     return text({ count: defs.length, value: defs });
   });
 
@@ -237,7 +241,7 @@ export function registerCustomFieldTools(s: McpServer) {
     if (!isList && listOptions?.length) return text({ ok: false, error: `listOptions only apply to list types, not ${type}.` });
     if (!isVisibleToContacts && !isVisibleToOrganizations) return text({ ok: false, error: "The field must be visible to Contacts, Organizations or both." });
     if (listOptions && new Set(listOptions.map(lc)).size !== listOptions.length) return text({ ok: false, error: "listOptions contains duplicates." });
-    const existing = (await listDefinitions()).find(d => lc(d.Name) === lc(name));
+    const existing = (await listDefinitions(true)).find(d => lc(d.Name) === lc(name));
     if (existing) return text({ ok: false, error: `A custom field named '${existing.Name}' already exists.`, existing });
 
     let createdKey: string | null = null;
@@ -267,7 +271,7 @@ export function registerCustomFieldTools(s: McpServer) {
     confirm: z.boolean().optional().default(false).describe("Must be true to actually delete"),
     reason: reasonParam,
   }, async ({ customFieldKey, confirm, reason }) => {
-    const def = (await listDefinitions()).find(d => d.Key === customFieldKey);
+    const def = (await listDefinitions(true)).find(d => d.Key === customFieldKey);
     if (!def) return text({ ok: false, error: `No custom field with key '${customFieldKey}'.` });
     if (!confirm) {
       return text({ ok: false, deleted: false, wouldDelete: def, message: "Nothing deleted. This removes the field and its values from every Contact and Organization. Call again with confirm=true to delete." });

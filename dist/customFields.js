@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { kget, pageAll, qs, odataString, text, verifiedWrite, KarbonError } from "./karbon.js";
+import { kget, pageAll, qs, odataString, text, verifiedWrite, KarbonError, clearKarbonCache } from "./karbon.js";
 // Custom fields (docs/KARBON_API.md › Custom Fields; Workflow 3).
 //
 // - Definitions: GET/POST /v3/CustomFields, DELETE /v3/CustomFields/{CustomFieldDefinitionKey}.
@@ -13,7 +13,10 @@ const enc = encodeURIComponent;
 const reasonParam = z.string().trim().min(1).describe("Why this change is being made — required for auditability");
 export const FIELD_TYPES = ["Text", "Number", "Date", "Boolean", "Colleague", "ListSingleSelect", "ListMultipleSelect"];
 const lc = (s) => (typeof s === "string" ? s.trim().toLowerCase() : "");
-async function listDefinitions() {
+// Cached for 24 h (src/karbon.ts); create/delete clear it. refresh reads fresh.
+async function listDefinitions(refresh = false) {
+    if (refresh)
+        clearKarbonCache("CustomFields");
     // The endpoint takes no paging parameters; follow nextLink if Karbon sends one.
     return (await pageAll("/CustomFields", {}, { from: "/CustomFields" })).value;
 }
@@ -129,8 +132,10 @@ export function sameValue(type, a, b) {
     return JSON.stringify(norm(a ?? [])) === JSON.stringify(norm(b ?? []));
 }
 export function registerCustomFieldTools(s) {
-    s.tool("list_custom_fields", "List the custom field definitions in this Karbon account: Key, Name, Type (Text, Number, Date, Boolean, Colleague, ListSingleSelect, ListMultipleSelect), whether visible on Contacts and/or Organizations, and ListOptions for list types.", {}, async () => {
-        const defs = await listDefinitions();
+    s.tool("list_custom_fields", "List the custom field definitions in this Karbon account: Key, Name, Type (Text, Number, Date, Boolean, Colleague, ListSingleSelect, ListMultipleSelect), whether visible on Contacts and/or Organizations, and ListOptions for list types. Cached for 24 hours; refresh reads fresh.", {
+        refresh: z.boolean().optional().default(false).describe("Read fresh from Karbon instead of the 24-hour cache."),
+    }, async ({ refresh }) => {
+        const defs = await listDefinitions(refresh);
         return text({ count: defs.length, value: defs });
     });
     s.tool("get_custom_field_values", "Get the custom field values for a Contact or Organization (EntityKey = ContactKey or OrganizationKey). Values are arrays of strings. Set resolveColleagues to turn Colleague UserKeys into names and emails.", {
@@ -240,7 +245,7 @@ export function registerCustomFieldTools(s) {
             return text({ ok: false, error: "The field must be visible to Contacts, Organizations or both." });
         if (listOptions && new Set(listOptions.map(lc)).size !== listOptions.length)
             return text({ ok: false, error: "listOptions contains duplicates." });
-        const existing = (await listDefinitions()).find(d => lc(d.Name) === lc(name));
+        const existing = (await listDefinitions(true)).find(d => lc(d.Name) === lc(name));
         if (existing)
             return text({ ok: false, error: `A custom field named '${existing.Name}' already exists.`, existing });
         let createdKey = null;
@@ -273,7 +278,7 @@ export function registerCustomFieldTools(s) {
         confirm: z.boolean().optional().default(false).describe("Must be true to actually delete"),
         reason: reasonParam,
     }, async ({ customFieldKey, confirm, reason }) => {
-        const def = (await listDefinitions()).find(d => d.Key === customFieldKey);
+        const def = (await listDefinitions(true)).find(d => d.Key === customFieldKey);
         if (!def)
             return text({ ok: false, error: `No custom field with key '${customFieldKey}'.` });
         if (!confirm) {

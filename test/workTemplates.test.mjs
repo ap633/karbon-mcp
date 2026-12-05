@@ -11,6 +11,8 @@ import { createServer } from "../dist/server.js";
 import { clientConfig } from "../dist/karbon.js";
 
 clientConfig.sleep = async () => {};
+clientConfig.minIntervalMs = 0; // spacing and caching are covered in test/volume.test.mjs
+clientConfig.cacheTtlMs = 0;
 console.log = () => {};
 
 const API = "https://api.karbonhq.com/v3";

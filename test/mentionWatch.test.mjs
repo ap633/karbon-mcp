@@ -6,10 +6,13 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 import http from "http";
-import { mentionsBot, parseEvents, handleEvents, ensureSubscription, loadState, startMentionWatch, mentionConfigFromEnv } from "../dist/mentionWatch.js";
-import { clientConfig } from "../dist/karbon.js";
+import { mentionsBot, parseEvents, handleEvents, ensureSubscription, loadState, startMentionWatch, mentionConfigFromEnv, signatureFor, validSignature, checkDelivery } from "../dist/mentionWatch.js";
+import { createHmac } from "crypto";
+import { clientConfig, karbonRequestStats } from "../dist/karbon.js";
 
 clientConfig.sleep = async () => {};
+clientConfig.minIntervalMs = 0; // spacing and caching are covered in test/volume.test.mjs
+clientConfig.cacheTtlMs = 0;
 console.log = () => {};
 
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
@@ -183,4 +186,80 @@ test("NoteComment event: an untagged 'yes' in Dream Claude's thread is queued; o
     Comments: [{ CommentKey: "Z1", CommentBody: "done", CreatedDate: later(2), AuthorEmailAddress: "tamieka@dreamaccounting.com.au" }],
   };
   assert.equal((await handleEvents({ ResourcePermaKey: "Z1", ResourceType: "NoteComment", ActionType: "Inserted", ParentEntityKey: "N5" }, s, c)).length, 0);
+});
+
+// ── Request volume and signing ───────────────────────────────────────────────
+
+test("a batch with several events for one note reads the note once, and is counted as mention-watch", async () => {
+  const c = cfg();
+  const s = loadState(c.stateFile);
+  notes.N5 = { Id: "N5", Subject: "", Body: "@Dream Claude hi", CreatedDate: later(1), AuthorEmailAddress: "hayley@dreamaccounting.com.au", Timelines: [],
+    Comments: [{ CommentKey: "K1", CommentBody: "more", CreatedDate: later(2), AuthorEmailAddress: "hayley@dreamaccounting.com.au" }] };
+  let reads = 0;
+  const inner = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => { if (String(url).includes("/Notes/")) reads++; return inner(url, opts); };
+  const before = karbonRequestStats().today.bySource["mention-watch"] ?? 0;
+  const out = await handleEvents([
+    { ResourcePermaKey: "N5", ResourceType: "Note", ActionType: "Inserted" },
+    { ResourcePermaKey: "K1", ResourceType: "NoteComment", ActionType: "Inserted", ParentEntityKey: "N5" },
+    { ResourcePermaKey: "N5", ResourceType: "Note", ActionType: "Updated" },
+  ], s, c);
+  assert.equal(reads, 1);
+  assert.equal(out.length, 1);
+  assert.equal(s.events.filter(e => e.result === "note already read in this batch").length, 2);
+  assert.equal((karbonRequestStats().today.bySource["mention-watch"] ?? 0) - before, 1);
+});
+
+test("signature: HMAC-SHA256 of the raw body, hex", () => {
+  const key = "96434E14-3C96-4F07-9FC2-CCC736827309";
+  const body = Buffer.from('{"ResourcePermaKey":"N1","ResourceType":"Note","ActionType":"Inserted"}');
+  const expected = createHmac("sha256", key).update(body).digest("hex");
+  assert.equal(signatureFor(body, key), expected);
+  assert.equal(validSignature(body, expected, key), true);
+  assert.equal(validSignature(body, expected.toUpperCase(), key), true);
+  assert.equal(validSignature(body, `sha256=${expected}`, key), true);
+  assert.equal(validSignature(Buffer.from(body.toString() + " "), expected, key), false, "any change to the body fails");
+  assert.equal(validSignature(body, "not-hex", key), false);
+  // No key: everything on the secret URL is accepted, as before.
+  assert.equal(checkDelivery(body, undefined, { signingKey: null }), "ok");
+  // Key set: a signed delivery must match; unsigned is accepted unless required.
+  assert.equal(checkDelivery(body, expected, { signingKey: key }), "ok");
+  assert.equal(checkDelivery(body, "0".repeat(64), { signingKey: key }), "bad signature");
+  assert.equal(checkDelivery(body, undefined, { signingKey: key }), "ok");
+  assert.equal(checkDelivery(body, undefined, { signingKey: key, requireSignature: true }), "unsigned");
+});
+
+test("config: signing key must suit Karbon; requiring a signature needs a key", () => {
+  const base = { MENTION_WATCH_ENABLED: "true", MENTION_WEBHOOK_SECRET: "s".repeat(20), MENTION_QUEUE_TOKEN: "q".repeat(20) };
+  assert.equal(mentionConfigFromEnv(base).signingKey, null);
+  assert.equal(mentionConfigFromEnv({ ...base, MENTION_WEBHOOK_SIGNING_KEY: "short" }), null);
+  assert.equal(mentionConfigFromEnv({ ...base, MENTION_WEBHOOK_SIGNING_KEY: "has spaces in it ok?" }), null);
+  assert.equal(mentionConfigFromEnv({ ...base, MENTION_WEBHOOK_SIGNING_KEY: "abcd-efgh_ijkl-mnop" }).signingKey, "abcd-efgh_ijkl-mnop");
+  assert.equal(mentionConfigFromEnv({ ...base, MENTION_REQUIRE_SIGNATURE: "true" }), null);
+});
+
+test("subscription is created with the SigningKey when one is set", async () => {
+  const c = { ...cfg(), signingKey: "abcd-efgh_ijkl-mnop" };
+  await ensureSubscription(loadState(c.stateFile), c);
+  assert.equal(posted[0].SigningKey, "abcd-efgh_ijkl-mnop");
+  const c2 = cfg();
+  subs = {}; posted = [];
+  await ensureSubscription(loadState(c2.stateFile), c2);
+  assert.equal("SigningKey" in posted[0], false, "no key, no SigningKey");
+});
+
+test("HTTP: with a signing key, a bad Signature is refused and a good one accepted", async () => {
+  const c = { ...cfg(), signingKey: "abcd-efgh_ijkl-mnop" };
+  const w = startMentionWatch(c, { timers: false });
+  const srv = http.createServer(async (req, res) => { if (!(await w.route(req, res))) { res.writeHead(404); res.end(); } });
+  await new Promise(r => srv.listen(0, "127.0.0.1", r));
+  const url = `http://127.0.0.1:${srv.address().port}/karbon/webhook/${c.webhookSecret}`;
+  try {
+    const ev = JSON.stringify({ ResourcePermaKey: "N0", ResourceType: "Note", ActionType: "Deleted" });
+    assert.equal((await realFetch(url, { method: "POST", body: ev, headers: { Signature: "0".repeat(64) } })).status, 401);
+    assert.equal((await realFetch(url, { method: "POST", body: ev, headers: { Signature: signatureFor(ev, c.signingKey) } })).status, 200);
+    assert.equal((await realFetch(url, { method: "POST", body: ev })).status, 200, "unsigned still accepted on the secret URL");
+  } finally {
+    srv.close();
+  }
 });
