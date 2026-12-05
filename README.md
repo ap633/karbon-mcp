@@ -13,7 +13,8 @@ Only endpoints listed in the spec are used. Never derive endpoints from `/v3/$me
 
 | File | What it does |
 | --- | --- |
-| `src/index.ts` | HTTP transport and sessions only |
+| `src/index.ts` | HTTP transport, sessions, login check and per-call log |
+| `src/oauth.ts` | OAuth sign-in for `/mcp` (metadata, registration, sign-in page, tokens) |
 | `src/server.ts` | `createServer()`, which registers every tool |
 | `src/karbon.ts` | Shared Karbon client: auth, 429/409 handling, paging, PrimaryStatus helpers, TenantSettings cache, verified writes |
 | `src/groupAudit.ts` | Client-group audit tools |
@@ -32,6 +33,25 @@ Only endpoints listed in the spec are used. Never derive endpoints from `/v3/$me
 | `KARBON_GB_KEY` | `Authorization: Bearer …` |
 | `KARBON_ACCESS_KEY` | `AccessKey: …` |
 | `PORT` | HTTP port (default 3000) |
+
+### Login (required)
+
+`/mcp` refuses every request without a valid login (401). If none of the settings below are set, it refuses everything (503) rather than running open.
+
+| Variable | What it is |
+| --- | --- |
+| `MCP_LOGIN_PASSWORD` | The Dream password people type on the sign-in page |
+| `OAUTH_SIGNING_SECRET` | 32+ random characters. Signs codes and tokens. **Change it to log every OAuth user out.** |
+| `MCP_ACCESS_TOKEN` | Optional fixed token for clients that send a header: Dream Claude on the iMac, Copilot Studio. Sent as `Authorization: Bearer …`, never in the URL. Change it to cut those off. |
+| `PUBLIC_BASE_URL` | `https://karbon-mcp-production.up.railway.app` (defaults to Railway's public domain) |
+| `OAUTH_REDIRECT_ALLOW` | Optional extra allowed redirect prefixes, comma separated. claude.ai, claude.com and localhost are allowed already. |
+
+How people connect:
+- **Claude (chat, Cowork, Claude in Chrome):** Settings → Connectors → add custom connector → `https://karbon-mcp-production.up.railway.app/mcp`. Claude opens the sign-in page: enter your name and the Dream password. Tokens last an hour and renew themselves for 30 days.
+- **Claude Code:** `claude mcp add --transport http karbon https://karbon-mcp-production.up.railway.app/mcp`, then `/mcp` to sign in. Or, for unattended use, add the header `Authorization: Bearer <MCP_ACCESS_TOKEN>`.
+- **Copilot Studio:** API key auth, header `Authorization`, value `Bearer <MCP_ACCESS_TOKEN>`.
+
+Every sign-in, connection and tool call is logged as one JSON line with the person's name, tool, IP and client. Arguments, passwords and tokens are never logged. Sessions belong to the person who opened them and close after 2 hours idle.
 
 The upload watch has its own settings: see [Client portal upload watch](#client-portal-upload-watch).
 
@@ -196,3 +216,5 @@ This compiles, then runs the mocked-Karbon tests. They cover: a write that repor
 ## Deploying
 
 Railway deploys from `main`. Changes go through a PR and review first.
+
+Set the login variables in Railway **before** merging anything that includes `src/oauth.ts`, or `/mcp` will be closed (503) until they are.
