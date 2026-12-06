@@ -6,6 +6,9 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { registerGroupAuditTools } from "../dist/groupAudit.js";
+import { clientConfig } from "../dist/karbon.js";
+
+clientConfig.minIntervalMs = 0;
 
 // ── Fixtures ──
 const groups = {

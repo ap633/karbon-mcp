@@ -4,24 +4,41 @@
 //
 // Rules (docs/KARBON_API.md, docs/KarbonAPI.json):
 // - Two headers on every request: Authorization: Bearer {token} and AccessKey.
-// - 429: wait the delay given in the message ("Try again in 10 seconds"), then retry.
+// - 429: wait the delay Karbon gives ("Try again in 10 seconds" in the body, or
+//   Retry-After; the longer of the two), else back off 2s/4s/8s/16s with jitter.
+//   At most 4 retries. While a 429 wait is running every queued request pauses.
 // - 409 code 4020: re-fetch, reapply the change, retry (at most twice), then fail clearly.
 // - Paging: $top ≤ 100 and follow @odata.nextLink; never increment $skip.
 // - Writes can return 204 / ok without persisting, so every write is read back.
 // - PrimaryStatus: $filter only matches the spaced form ("In Progress"); responses
 //   use either form depending on the endpoint.
+//
+// Volume (Karbon asked us, Dec 2026, to stay under 50k requests a day):
+// - One limiter for the whole process: 3 requests in flight, KARBON_MIN_INTERVAL_MS apart.
+// - Every outgoing request (retries too) is counted per Sydney day and per source
+//   (withKarbonSource), logged hourly and kept in KARBON_STATS_FILE.
+// - Users, WorkTemplates, TenantSettings and CustomFields (definitions) are cached
+//   for KARBON_CACHE_TTL_HOURS (default 24); a write to one of them clears it.
+import fs from "fs";
+import path from "path";
+import { AsyncLocalStorage } from "async_hooks";
 export const BASE = "https://api.karbonhq.com/v3";
 const API_ORIGIN = new URL(BASE).origin;
 const TOKEN = process.env.KARBON_ACCESS_KEY ?? "";
 const GB_KEY = process.env.KARBON_GB_KEY ?? "";
 export const PAGE_SIZE = 100;
-export const DEFAULT_429_DELAY_MS = 10_000;
-const MAX_ATTEMPTS = 5;
+const MAX_ATTEMPTS = 5; // so at most 4 retries, for 429 and for 5xx
 const MAX_CONFLICT_RETRIES = 2;
-const TENANT_TTL_MS = 10 * 60 * 1000;
-// Overridable so tests don't wait out real rate-limit delays.
+const MAX_IN_FLIGHT = 3;
+const envNum = (v, dflt) => (v !== undefined && v.trim() !== "" && Number.isFinite(Number(v)) ? Number(v) : dflt);
+// Overridable so tests don't wait out real delays.
+// sleep: 429 and 5xx waits. spacingSleep: the gap between requests (minIntervalMs).
 export const clientConfig = {
     sleep: (ms) => new Promise(r => setTimeout(r, ms)),
+    spacingSleep: (ms) => new Promise(r => setTimeout(r, ms)),
+    minIntervalMs: envNum(process.env.KARBON_MIN_INTERVAL_MS, 250),
+    cacheTtlMs: envNum(process.env.KARBON_CACHE_TTL_HOURS, 24) * 3_600_000,
+    random: Math.random,
 };
 export class KarbonError extends Error {
     status;
@@ -44,17 +61,205 @@ function resolveUrl(pathOrUrl) {
         throw new KarbonError(`Refusing to call non-Karbon URL: ${pathOrUrl}`, 0);
     return pathOrUrl;
 }
-export function rateLimitDelayMs(body, retryAfter) {
+// Delay Karbon asked for on a 429: the longer of "Try again in N seconds" in the
+// body and the Retry-After header (seconds or an HTTP date). null when neither is given.
+export function rateLimitDelayMs(body, retryAfter, now = Date.now()) {
+    const found = [];
     const m = body.match(/(\d+(?:\.\d+)?)\s*sec/i);
     if (m)
-        return Math.round(Number(m[1]) * 1000);
-    if (retryAfter !== null && retryAfter !== "") {
+        found.push(Math.round(Number(m[1]) * 1000));
+    if (retryAfter !== null && retryAfter.trim() !== "") {
         const secs = Number(retryAfter);
         if (Number.isFinite(secs))
-            return secs * 1000;
+            found.push(Math.max(0, secs * 1000));
+        else if (Number.isFinite(Date.parse(retryAfter)))
+            found.push(Math.max(0, Date.parse(retryAfter) - now));
     }
-    return DEFAULT_429_DELAY_MS;
+    return found.length ? Math.max(...found) : null;
 }
+// Backoff when Karbon gives no delay: 2s, 4s, 8s, 16s for retries 1–4, plus up to 25% jitter.
+export function backoffDelayMs(retry, random = clientConfig.random) {
+    const base = 2000 * 2 ** Math.max(0, retry - 1);
+    return Math.round(base + base * 0.25 * random());
+}
+// ── Request counter (per Sydney day, per source) ─────────────────────────────
+const sourceStore = new AsyncLocalStorage();
+// Tag every Karbon request made inside fn (and anything it awaits) with `source`,
+// e.g. 'upload-watch', 'mention-watch', 'tool:list_work'. Untagged requests count as 'other'.
+export function withKarbonSource(source, fn) {
+    return sourceStore.run(source, fn);
+}
+export function currentKarbonSource() {
+    return sourceStore.getStore() ?? "other";
+}
+const STATS_KEEP_DAYS = 60;
+const STATS_LOG_MS = 3_600_000;
+const STATS_SAVE_MS = 60_000;
+const sydneyDayFmt = new Intl.DateTimeFormat("en-CA", { timeZone: "Australia/Sydney", year: "numeric", month: "2-digit", day: "2-digit" });
+export const sydneyDay = (d = new Date()) => sydneyDayFmt.format(d);
+// KARBON_STATS_FILE, else /data/karbon-requests.json when /data exists (the Railway
+// volume), else counts are kept in memory only. "none" turns the file off.
+function defaultStatsFile() {
+    const env = process.env.KARBON_STATS_FILE;
+    if (env !== undefined && env.trim() !== "")
+        return env.trim().toLowerCase() === "none" ? null : env.trim();
+    try {
+        return fs.statSync("/data").isDirectory() ? "/data/karbon-requests.json" : null;
+    }
+    catch {
+        return null;
+    }
+}
+const stats = {
+    file: defaultStatsFile(), days: new Map(), today: null, dirty: false, timers: false,
+};
+function loadStats() {
+    if (!stats.file)
+        return;
+    try {
+        const raw = JSON.parse(fs.readFileSync(stats.file, "utf8"));
+        for (const d of raw.days ?? []) {
+            if (d && typeof d.day === "string")
+                stats.days.set(d.day, { day: d.day, total: Number(d.total) || 0, bySource: { ...(d.bySource ?? {}) } });
+        }
+    }
+    catch { /* no file yet */ }
+}
+loadStats();
+function keptDays() {
+    return [...stats.days.values()].sort((a, b) => b.day.localeCompare(a.day)).slice(0, STATS_KEEP_DAYS);
+}
+function saveStats() {
+    if (!stats.file || !stats.dirty)
+        return;
+    try {
+        const keep = keptDays();
+        stats.days = new Map(keep.map(d => [d.day, d]));
+        fs.mkdirSync(path.dirname(stats.file), { recursive: true });
+        const tmp = `${stats.file}.tmp`;
+        fs.writeFileSync(tmp, JSON.stringify({ days: keep }, null, 2));
+        fs.renameSync(tmp, stats.file);
+        stats.dirty = false;
+    }
+    catch (e) {
+        console.log(JSON.stringify({ karbonRequests: "save failed", error: e.message }));
+    }
+}
+function dayStats(day) {
+    let d = stats.days.get(day);
+    if (!d) {
+        d = { day, total: 0, bySource: {} };
+        stats.days.set(day, d);
+    }
+    return d;
+}
+function logStats(d, final = false) {
+    console.log(JSON.stringify({ karbonRequests: { day: d.day, total: d.total, bySource: d.bySource, ...(final ? { final: true } : {}) } }));
+}
+// When the Sydney day changes, log the finished day's final total once.
+function rollDay(now) {
+    const day = sydneyDay(now);
+    if (stats.today && stats.today !== day) {
+        logStats(dayStats(stats.today), true);
+        stats.dirty = true;
+        saveStats();
+    }
+    stats.today = day;
+}
+function startStatsTimers() {
+    if (stats.timers)
+        return;
+    stats.timers = true;
+    setInterval(() => { rollDay(new Date()); logStats(dayStats(stats.today)); saveStats(); }, STATS_LOG_MS).unref();
+    setInterval(saveStats, STATS_SAVE_MS).unref();
+    process.once("exit", saveStats);
+}
+// Count one outgoing HTTP request.
+export function recordKarbonRequest(source = currentKarbonSource(), now = new Date()) {
+    rollDay(now);
+    const d = dayStats(stats.today);
+    d.total++;
+    d.bySource[source] = (d.bySource[source] ?? 0) + 1;
+    stats.dirty = true;
+    startStatsTimers();
+}
+// Today's counts, and every day kept (newest first, up to 60).
+export function karbonRequestStats(now = new Date()) {
+    const day = sydneyDay(now);
+    const t = stats.days.get(day) ?? { day, total: 0, bySource: {} };
+    return { today: { ...t, bySource: { ...t.bySource } }, days: keptDays().map(d => ({ ...d, bySource: { ...d.bySource } })) };
+}
+// Tests: point the counter at a file (or none) and reload from it.
+export function resetKarbonRequestStats(file = null) {
+    stats.file = file;
+    stats.days = new Map();
+    stats.today = null;
+    stats.dirty = false;
+    loadStats();
+}
+export function flushKarbonRequestStats() { stats.dirty = true; saveStats(); }
+// ── Shared limiter: 3 in flight, minIntervalMs apart, global 429 cooldown ────
+let inFlight = 0;
+const slotWaiters = [];
+let nextStartAt = 0;
+let cooldown = null;
+const activeCooldown = () => cooldown;
+function startCooldown(ms) {
+    const until = Date.now() + ms;
+    if (cooldown && cooldown.until >= until)
+        return cooldown.done;
+    const c = { until, done: Promise.resolve() };
+    c.done = clientConfig.sleep(ms).then(() => { if (cooldown === c)
+        cooldown = null; });
+    cooldown = c;
+    return c.done;
+}
+async function acquireSlot() {
+    for (;;) {
+        for (let c = activeCooldown(); c; c = activeCooldown())
+            await c.done;
+        if (inFlight < MAX_IN_FLIGHT)
+            break;
+        await new Promise(r => slotWaiters.push(r));
+    }
+    inFlight++;
+    const now = Date.now();
+    const startAt = Math.max(now, nextStartAt);
+    nextStartAt = startAt + Math.max(0, clientConfig.minIntervalMs);
+    if (startAt > now)
+        await clientConfig.spacingSleep(startAt - now);
+    // A 429 elsewhere while we waited for our turn: hold until it's over.
+    for (let c = activeCooldown(); c; c = activeCooldown())
+        await c.done;
+}
+function releaseSlot() {
+    inFlight--;
+    slotWaiters.shift()?.();
+}
+// ── Cache for rarely-changing data ───────────────────────────────────────────
+// GETs on these collections are cached for clientConfig.cacheTtlMs (default 24 h).
+// Any POST/PUT/PATCH/DELETE on the same collection clears that collection's entries.
+// /CustomFields is the definitions; /CustomFieldValues doesn't match and isn't cached.
+// A redeploy clears everything.
+const CACHEABLE = /^\/(Users|WorkTemplates|TenantSettings|CustomFields)(?=\/|\?|$)/i;
+const cache = new Map();
+function cacheRoot(url) {
+    const m = new URL(url).pathname.replace(/^\/v3/i, "").match(CACHEABLE);
+    return m ? m[1].toLowerCase() : null;
+}
+// Clear cached responses for one collection ("Users", "WorkTemplates",
+// "TenantSettings", "CustomFields"), or all of them.
+export function clearKarbonCache(collection) {
+    if (!collection) {
+        cache.clear();
+        return;
+    }
+    const root = collection.replace(/^\//, "").toLowerCase();
+    for (const k of [...cache.keys()])
+        if (cacheRoot(k) === root)
+            cache.delete(k);
+}
+const clone = (v) => (v === null || typeof v !== "object" ? v : structuredClone(v));
 function parseBody(text) {
     if (!text.trim())
         return null;
@@ -74,14 +279,37 @@ function errorDetails(body) {
 }
 export async function karbonRequest(pathOrUrl, opts = {}) {
     const url = resolveUrl(pathOrUrl);
+    const method = (opts.method ?? "GET").toUpperCase();
+    const root = cacheRoot(url);
+    const cacheable = !!root && method === "GET" && clientConfig.cacheTtlMs > 0;
+    if (root && method !== "GET")
+        clearKarbonCache(root);
+    if (cacheable) {
+        const hit = cache.get(url);
+        if (hit && Date.now() - hit.at < clientConfig.cacheTtlMs)
+            return { status: hit.status, body: clone(hit.body), headers: hit.headers };
+    }
+    let rateLimited = 0;
     for (let attempt = 1;; attempt++) {
-        const res = await fetch(url, {
-            ...opts,
-            headers: { "Content-Type": "application/json", Accept: "application/json", AccessKey: TOKEN, Authorization: `Bearer ${GB_KEY}`, ...(opts.headers ?? {}) },
-        });
-        const text = await res.text();
+        await acquireSlot();
+        let res;
+        let text;
+        try {
+            recordKarbonRequest();
+            res = await fetch(url, {
+                ...opts,
+                headers: { "Content-Type": "application/json", Accept: "application/json", AccessKey: TOKEN, Authorization: `Bearer ${GB_KEY}`, ...(opts.headers ?? {}) },
+            });
+            text = await res.text();
+        }
+        finally {
+            releaseSlot();
+        }
         if (res.status === 429 && attempt < MAX_ATTEMPTS) {
-            await clientConfig.sleep(rateLimitDelayMs(text, res.headers.get("retry-after")));
+            rateLimited++;
+            const wait = rateLimitDelayMs(text, res.headers.get("retry-after")) ?? backoffDelayMs(rateLimited);
+            console.log(JSON.stringify({ karbon429: { source: currentKarbonSource(), retry: rateLimited, waitMs: wait } }));
+            await startCooldown(wait);
             continue;
         }
         if (res.status >= 500 && attempt < MAX_ATTEMPTS) {
@@ -93,6 +321,8 @@ export async function karbonRequest(pathOrUrl, opts = {}) {
             const { code, message } = errorDetails(body);
             throw new KarbonError(`Karbon ${res.status}${code ? ` (${code})` : ""}: ${message ?? text}`, res.status, code, body);
         }
+        if (cacheable)
+            cache.set(url, { at: Date.now(), status: res.status, body: clone(body), headers: res.headers });
         return { status: res.status, body, headers: res.headers };
     }
 }
@@ -189,15 +419,13 @@ export function sameStatus(a, b) {
 export function normalizeStatusFilter(filter) {
     return filter.replace(/(PrimaryStatus\s+eq\s+')((?:[^']|'')*)(')/gi, (_m, pre, val, post) => `${pre}${toSpacedStatus(val)}${post}`);
 }
-let tenantCache = null;
+// Cached with the other rarely-changing data (see clearKarbonCache). refresh re-reads it.
 export async function getTenantSettings(refresh = false) {
-    if (!refresh && tenantCache && Date.now() - tenantCache.at < TENANT_TTL_MS)
-        return tenantCache.value;
-    const value = (await kget("/TenantSettings") ?? {});
-    tenantCache = { at: Date.now(), value };
-    return value;
+    if (refresh)
+        clearTenantCache();
+    return (await kget("/TenantSettings") ?? {});
 }
-export function clearTenantCache() { tenantCache = null; }
+export function clearTenantCache() { clearKarbonCache("TenantSettings"); }
 const lc = (v) => (typeof v === "string" ? v.trim().toLowerCase() : "");
 // Secondary statuses Karbon will keep for this PrimaryStatus AND this WorkType.
 // TenantSettings lists secondaries under each primary (WorkStatuses[].Children) and,
